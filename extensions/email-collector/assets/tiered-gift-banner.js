@@ -18,7 +18,7 @@
     lastCart: null,
     lastError: null,
     started: false,
-    version: "pgy-tiered-gift-checkout-2026-08-18-2",
+    version: "pgy-tiered-gift-checkout-2026-12-07-1",
   });
 
   var root = document.querySelector("[data-pgy-tiered-gift]");
@@ -98,6 +98,10 @@
       restoreMisplacedHides();
 
       try {
+        // Checkout-only gifts: always strip gift lines on load, including /cart
+        // after the customer presses Back from checkout.
+        await cleanupGiftLines({ immediate: true, forceUi: true });
+
         if (isCartPage()) {
           sessionStorage.setItem(CART_VISIT_KEY, "1");
           var cart = await fetchCart();
@@ -117,8 +121,6 @@
               }),
             });
           }
-        } else {
-          await cleanupGiftLines({ immediate: true });
         }
       } catch (error) {
         console.warn("[PGY tiered gift] Boot cleanup failed.", error);
@@ -511,16 +513,8 @@
 
     function hideGiftLinesInDom() {
       if (isCartPage()) {
-        document
-          .querySelectorAll(
-            '[data-pgy-gift-hidden="true"], .pgy-tiered-gift-line--hidden',
-          )
-          .forEach(function (line) {
-            delete line.dataset.pgyGiftHidden;
-            line.classList.remove("pgy-tiered-gift-line--hidden");
-            line.style.removeProperty("display");
-            line.removeAttribute("hidden");
-          });
+        // Gifts are checkout-only; never leave gift rows visible on /cart.
+        removeGiftLinesFromDom();
         return;
       }
 
@@ -918,10 +912,12 @@
     async function runReturnCleanup(reason) {
       if (isCartPage()) {
         sessionStorage.setItem(CART_VISIT_KEY, "1");
-        return;
       }
 
-      log("return-cleanup", { reason: reason || "unknown" });
+      log("return-cleanup", {
+        reason: reason || "unknown",
+        cartPage: isCartPage(),
+      });
       state.ensuring = false;
       state.cleaning = false;
       state.refreshing = false;
@@ -973,15 +969,18 @@
 
         if (isCartPage()) {
           sessionStorage.setItem(CART_VISIT_KEY, "1");
+          // Cold loads are cleaned in boot(). pageshow only covers bfcache Back
+          // from checkout (script state restored, boot does not re-run).
+          if (!event.persisted) return;
+        } else if (!event.persisted && !fromCheckout && !fromCart) {
           return;
         }
-
-        if (!event.persisted && !fromCheckout && !fromCart) return;
 
         log("pageshow", {
           persisted: !!event.persisted,
           fromCheckout: fromCheckout,
           fromCart: fromCart,
+          cartPage: isCartPage(),
         });
         scheduleReturnCleanup("pageshow");
       });
