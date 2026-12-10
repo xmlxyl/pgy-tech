@@ -102,16 +102,25 @@ export async function updateProductNetQuantity(admin, { productId, range }) {
 }
 
 export async function getProductSalesYearStart(admin) {
-  const { shop } = await graphql(admin, SHOP_TIMEZONE);
-  const year = new Intl.DateTimeFormat("en", {
-    timeZone: shop.ianaTimezone,
-    year: "numeric",
-  }).format(new Date());
-  return `${year}-01-01`;
+  return `${(await getProductSalesDate(admin)).slice(0, 4)}-01-01`;
 }
 
-export async function updateProductSalesBatch(admin, { all, after, ids, range }) {
+export async function getProductSalesDate(admin, date = new Date(), signal) {
+  const { shop } = await graphql(admin, SHOP_TIMEZONE, undefined, signal);
+  const parts = new Intl.DateTimeFormat("en", {
+    timeZone: shop.ianaTimezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const { year, month, day } = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${year}-${month}-${day}`;
+}
+
+export async function updateProductSalesBatch(admin, { all, after, ids, range, reportUntil, signal }) {
   validateRange(range);
+  const reportingRange = reportUntil ? { ...range, until: reportUntil } : range;
+  validateRange(reportingRange);
   if (all ? (after && !/^[1-9]\d{0,19}$/.test(after)) :
     (!ids.length || ids.length > PRODUCT_SALES_BATCH_SIZE || ids.some((id) => !legacyProductId(id)))) {
     throw new Error("商品选择无效，请重新选择。");
@@ -120,7 +129,7 @@ export async function updateProductSalesBatch(admin, { all, after, ids, range })
   const query = "status:active,draft,archived,unlisted" + (after ? ` id:>${after}` : "");
   const { netQuantityDefinition, selected, catalog } = await graphql(admin, BATCH, {
     all, query, ids: all ? [] : ids, limit: PRODUCT_SALES_BATCH_SIZE, namespace, key,
-  });
+  }, signal);
   const products = all ? catalog.nodes : selected;
   const existingIds = products.filter((product) => product?.id).map((product) => legacyProductId(product.id));
   const next = all && catalog.pageInfo.hasNextPage ? existingIds.at(-1) : null;
@@ -129,20 +138,24 @@ export async function updateProductSalesBatch(admin, { all, after, ids, range })
   if (all && catalog.pageInfo.hasNextPage && !advances) {
     throw new Error("Shopify 返回的商品分页位置无效。");
   }
-  const quantities = existingIds.length ? await reportQuantities(admin, existingIds, range) : new Map();
-  const results = await Promise.all(products.map(async (product, index) => {
+  const quantities = existingIds.length
+    ? await reportQuantities(admin, existingIds, reportingRange, signal)
+    : new Map();
+  const writes = await Promise.allSettled(products.map(async (product, index) => {
     const title = product?.title ?? ids[index];
     if (!product?.id) return { title, error: "找不到该商品。" };
     try {
       const quantity = quantities.get(legacyProductId(product.id));
-      await saveQuantity(admin, product, quantityType(product, netQuantityDefinition), quantity, range);
+      await saveQuantity(admin, product, quantityType(product, netQuantityDefinition), quantity, range, signal);
       return { title, quantity };
     } catch (error) {
-      if (error instanceof Response) throw error;
+      if (error instanceof Response || (signal && (signal.aborted || error.retryable))) throw error;
       return { title, error: error.message };
     }
   }));
-  return { results, next };
+  const rejected = writes.find(({ status }) => status === "rejected");
+  if (rejected) throw rejected.reason;
+  return { results: writes.map(({ value }) => value), next };
 }
 
 function legacyProductId(id) {
@@ -157,12 +170,12 @@ function quantityType(product, definition) {
   return type;
 }
 
-async function reportQuantities(admin, ids, { since, until }) {
+async function reportQuantities(admin, ids, { since, until }, signal) {
   if (ids.some((id) => !id)) throw new Error("Shopify 返回了无效的商品 ID。");
   const filter = ids.length === 1 ? `= ${ids[0]}` : `IN (${ids.join(", ")})`;
   const { shopifyqlQuery: report } = await graphql(admin, REPORT, {
     query: `FROM sales SHOW net_items_sold WHERE product_id ${filter} GROUP BY product_id SINCE ${since} UNTIL ${until}`,
-  });
+  }, signal);
   if (report?.parseErrors?.length) {
     throw new Error(`Shopify 报表查询失败：${report.parseErrors.join("；")}`);
   }
@@ -189,7 +202,7 @@ async function reportQuantities(admin, ids, { since, until }) {
   return quantities;
 }
 
-async function saveQuantity(admin, product, type, quantity, { since, until }) {
+async function saveQuantity(admin, product, type, quantity, { since, until }, signal) {
   // Compare both fields so a storefront request cannot overwrite a newly configured range.
   const { metafieldsSet: saved } = await graphql(admin, SAVE, {
     metafields: [
@@ -203,10 +216,10 @@ async function saveQuantity(admin, product, type, quantity, { since, until }) {
         compareDigest: product.salesRange?.compareDigest ?? null,
       },
     ],
-  });
+  }, signal);
   if (saved?.userErrors?.length) {
     if (saved.userErrors.some(({ code }) => code === "STALE_OBJECT")) {
-      throw new Error("该元字段刚被其他操作更新。请重新提交。");
+      throw Object.assign(new Error("该元字段刚被其他操作更新。请重新提交。"), { retryable: true });
     }
     throw new Error(`写入元字段失败：${saved.userErrors.map(({ message }) => message).join("；")}`);
   }
@@ -229,20 +242,28 @@ function isDate(value) {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-async function graphql(admin, query, variables) {
+async function graphql(admin, query, variables, signal) {
   let payload;
   try {
-    const response = await admin.graphql(query, { variables, apiVersion: ApiVersion.April26 });
+    const response = await admin.graphql(query, { variables, apiVersion: ApiVersion.April26, signal });
     payload = await response.json();
   } catch (error) {
     if (error instanceof Response) throw error;
     const errors = error?.body?.errors?.graphQLErrors;
-    throw new Error(errors?.map(({ message }) => message).join("；") ||
-      "无法完成 Shopify API 请求，请稍后重试。");
+    throw graphqlError(errors);
   }
   if (payload.errors?.length) {
-    throw new Error(payload.errors.map(({ message }) => message).join("；"));
+    throw graphqlError(payload.errors);
   }
   if (!payload.data) throw new Error("Shopify 未返回所需数据。");
   return payload.data;
+}
+
+function graphqlError(errors) {
+  const message = errors?.map(({ message }) => message).join("；") ||
+    "无法完成 Shopify API 请求，请稍后重试。";
+  return Object.assign(new Error(message), {
+    retryable: !errors?.length || errors.some(({ extensions }) =>
+      ["THROTTLED", "INTERNAL_SERVER_ERROR"].includes(extensions?.code)),
+  });
 }

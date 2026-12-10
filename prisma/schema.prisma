@@ -225,3 +225,16 @@ model LuckyWheelClaim {
   @@index([shop, couponCode])
   @@index([shop, createdAt])
 }
+
+model ProductSalesSync {
+  shop         String    @id
+  scheduledAt  DateTime
+  reportDate   String
+  cursor       String?
+  updatedCount Int       @default(0)
+  failedCount  Int       @default(0)
+  failures     Json      @default("[]")
+  completedAt  DateTime?
+  leaseToken   String?
+  leaseUntil   DateTime
+}
