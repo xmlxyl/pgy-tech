@@ -46,8 +46,9 @@ export async function handleProductSalesSync(request) {
     if (error instanceof SessionNotFoundError) {
       return reply(403, { status: "missing_shopify_session" });
     }
+    if (error?.retryAt) return rateLimited(error.retryAt);
     if (!signal.aborted) console.error("Product sales sync interrupted", { shop, message: error?.message });
-    return reply(503, { status: "retry_pending" });
+    return reply(503, { status: signal.aborted ? "retry_pending" : "sync_interrupted" });
   }
 }
 
@@ -61,6 +62,11 @@ async function runSync({ admin, shop, scheduledAt, signal, deadline }) {
   if (sameRun && current.completedAt) return finish(current);
 
   const now = new Date();
+  if (current?.leaseUntil > now) {
+    return current.leaseToken
+      ? reply(503, { status: "running" })
+      : rateLimited(current.leaseUntil.getTime(), current);
+  }
   const token = randomUUID();
   const lease = { leaseToken: token, leaseUntil: new Date(now.getTime() + leaseMs) };
   let acquired;
@@ -85,11 +91,13 @@ async function runSync({ admin, shop, scheduledAt, signal, deadline }) {
   if (!acquired.count) return reply(503, { status: "running" });
 
   const owned = { shop, leaseToken: token };
+  let retryAt;
+  let job;
   try {
-    const job = await jobs.findUniqueOrThrow({ where: { shop } });
+    job = await jobs.findUniqueOrThrow({ where: { shop } });
     const range = { since: `${job.reportDate.slice(0, 4)}-01-01`, until: "today" };
     while (!signal.aborted && Date.now() + batchStartBudgetMs < deadline) {
-      const { results, next } = await updateProductSalesBatch(admin, {
+      const { results, next, nextReportAt } = await updateProductSalesBatch(admin, {
         all: true, after: job.cursor, range, reportUntil: job.reportDate, signal,
       });
       const failures = results.filter(({ error }) => error);
@@ -110,11 +118,30 @@ async function runSync({ admin, shop, scheduledAt, signal, deadline }) {
       });
       if (!checkpoint.count) return reply(503, { status: "retry_pending" });
       if (job.completedAt) return finish(job);
+      if (nextReportAt > Date.now()) {
+        retryAt = nextReportAt;
+        return rateLimited(retryAt, job);
+      }
     }
     return reply(503, { status: "retry_pending", updated: job.updatedCount, failed: job.failedCount });
+  } catch (error) {
+    if (!error?.retryAt) throw error;
+    retryAt = error.retryAt;
+    console.warn("Product sales sync throttled", { shop, retryAt: new Date(retryAt).toISOString() });
+    return rateLimited(retryAt, job);
   } finally {
-    await jobs.updateMany({ where: owned, data: { leaseToken: null, leaseUntil: new Date() } });
+    await jobs.updateMany({ where: owned, data: { leaseToken: null, leaseUntil: new Date(retryAt ?? Date.now()) } });
   }
+}
+
+function rateLimited(retryAt, job) {
+  const retryAfter = Math.max(1, Math.ceil((retryAt - Date.now()) / 1000));
+  return reply(429, {
+    status: "shopify_rate_limited",
+    retryAt: new Date(retryAt).toISOString(),
+    updated: job?.updatedCount,
+    failed: job?.failedCount,
+  }, { "Retry-After": String(retryAfter) });
 }
 
 function finish(job) {
