@@ -16,6 +16,7 @@ const requiredScopes = [
   "read_files",
   "write_files",
   "read_products",
+  "read_reports",
   "write_app_proxy",
   "write_discounts",
   "write_metaobject_definitions",

@@ -1,0 +1,33 @@
+{%- assign quantity = product.metafields.custom.netquantity.value -%}
+<pgy-net-quantity
+  data-product-id="{{ product.id }}"
+  data-proxy-url="{{ block.settings.proxy_url | escape }}"
+  {{ block.shopify_attributes }}
+>
+  <p{% if quantity == nil %} hidden{% endif %} aria-live="polite">
+    {{ block.settings.label | escape }} <span>{{ quantity }}</span>
+  </p>
+</pgy-net-quantity>
+
+{% schema %}
+{
+  "name": "Net units sold",
+  "target": "section",
+  "javascript": "product-net-quantity.js",
+  "enabled_on": { "templates": ["product"] },
+  "settings": [
+    {
+      "type": "text",
+      "id": "label",
+      "label": "Label",
+      "default": "Net units sold"
+    },
+    {
+      "type": "text",
+      "id": "proxy_url",
+      "label": "App proxy path",
+      "default": "/apps/pgy-tech/product-sales"
+    }
+  ]
+}
+{% endschema %}
